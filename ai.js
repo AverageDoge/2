@@ -6,6 +6,40 @@ const AI_ENDPOINT = "https://ai2.uraverageopdoge.workers.dev";
 // State
 let chatHistory = []; 
 
+// Persistent anonymous ID so the Worker's daily per-user limits work (falls back to IP server-side)
+function getAiUserId() {
+    try {
+        let id = localStorage.getItem("roogle_ai_uid");
+        if (!id) {
+            id = "u_" + Math.random().toString(36).slice(2, 12) + Date.now().toString(36);
+            localStorage.setItem("roogle_ai_uid", id);
+        }
+        return id;
+    } catch (e) {
+        return undefined;
+    }
+}
+
+// Pull readable error text out of a failed Worker response (e.g. 429 daily limit)
+async function readAiError(response) {
+    try {
+        const data = await response.json();
+        if (data && data.error) return data.error;
+    } catch (e) {}
+    return "AI Server Error";
+}
+
+// Pull the text piece out of one streamed chunk (supports old + new Workers AI formats)
+function extractChunkText(data) {
+    if (typeof data.response === "string") return data.response;
+    const choice = data.choices && data.choices[0];
+    if (choice) {
+        if (choice.delta && typeof choice.delta.content === "string") return choice.delta.content;
+        if (choice.message && typeof choice.message.content === "string") return choice.message.content;
+    }
+    return "";
+}
+
 // -------------------- 1. INJECT MODAL & CSS --------------------
 if (!document.getElementById("ai-modal")) {
     const aiModalDiv = document.createElement("div");
@@ -149,7 +183,7 @@ if (!document.getElementById("ai-modal")) {
                     <button id="ai-new-chat" class="new-chat-btn"><span>+</span> New Chat</button>
                     <div style="flex:1;"></div>
                     <div style="font-size:10px; color:#888; text-align:center;">
-                        Powered by Llama 3.2 <br> & Tavily Search
+                        Powered by Gemma 4 <br> & Tavily Search
                     </div>
                 </div>
 
@@ -161,7 +195,7 @@ if (!document.getElementById("ai-modal")) {
                     </div>
 
                     <div class="input-area">
-                        <input type="text" id="ai-user-input" class="ai-input" placeholder="Ask anything (e.g., 'News today')..." autocomplete="off" />
+                        <input type="text" id="ai-user-input" class="ai-input" placeholder="Ask anything, or type /image a cat in space..." autocomplete="off" />
                         <button id="ai-send-btn" class="send-btn">➤</button>
                     </div>
                 </div>
@@ -226,18 +260,43 @@ async function handleSend() {
     aiInput.disabled = true;
     aiSendBtn.disabled = true;
 
-    // 1. Force the AI to know the current date and that it HAS search tools
-    // This prevents the "I don't know future events" error.
-    const today = new Date().toLocaleDateString('en-US', { weekday: 'long', year: 'numeric', month: 'long', day: 'numeric' });
-    
-    const systemPrompt = {
-        role: "system",
-        content: `Current Date: ${today}. You are Roogle AI. You have access to real-time information via Tavily Search. When asked about current events, news, or weather, you MUST use your search tool. Do not claim you cannot search.`
-    };
+    // The Worker now adds the date, system prompt and web search itself,
+    // so we only send the conversation (user/assistant messages).
+    const messagesToSend = [...chatHistory, { role: "user", content: text }];
 
-    // Prepare message payload: Always put System Prompt first
-    const messagesToSend = [systemPrompt, ...chatHistory, { role: "user", content: text }];
-    
+    // Image mode: /image <prompt>
+    if (/^\/image\s+/i.test(text)) {
+        const imgBubble = appendMessage("ai", "Generating image...");
+        try {
+            const response = await fetch(AI_ENDPOINT, {
+                method: "POST",
+                headers: { "Content-Type": "application/json" },
+                body: JSON.stringify({
+                    mode: "image",
+                    userId: getAiUserId(),
+                    prompt: text.replace(/^\/image\s+/i, "")
+                })
+            });
+            if (!response.ok) throw new Error(await readAiError(response));
+            const data = await response.json();
+            if (!data.image) throw new Error("No image returned.");
+            imgBubble.textContent = "";
+            const img = document.createElement("img");
+            img.src = data.image;
+            img.style.cssText = "max-width:100%; border-radius:10px; display:block;";
+            imgBubble.appendChild(img);
+            chatContainer.scrollTop = chatContainer.scrollHeight;
+        } catch (err) {
+            imgBubble.textContent = "Error: " + err.message;
+            console.error(err);
+        } finally {
+            aiInput.disabled = false;
+            aiSendBtn.disabled = false;
+            aiInput.focus();
+        }
+        return;
+    }
+
     // Update local history
     chatHistory.push({ role: "user", content: text });
 
@@ -250,11 +309,13 @@ async function handleSend() {
             method: "POST",
             headers: { "Content-Type": "application/json" },
             body: JSON.stringify({ 
+                mode: "chat",
+                userId: getAiUserId(),
                 messages: messagesToSend 
             })
         });
 
-        if (!response.ok) throw new Error("AI Server Error");
+        if (!response.ok) throw new Error(await readAiError(response));
 
         const reader = response.body.getReader();
         const decoder = new TextDecoder();
@@ -278,13 +339,14 @@ async function handleSend() {
                 const trimmed = line.trim();
                 if (!trimmed || trimmed === "data: [DONE]") continue;
 
-                if (trimmed.startsWith("data: ")) {
+                if (trimmed.startsWith("data:")) {
                     try {
-                        const jsonStr = trimmed.substring(6); // Remove "data: "
+                        const jsonStr = trimmed.substring(5).trim(); // Remove "data:"
                         const data = JSON.parse(jsonStr);
+                        const piece = extractChunkText(data);
                         
-                        if (data.response) {
-                            fullResponse += data.response;
+                        if (piece) {
+                            fullResponse += piece;
                             
                             // Live Render with Basic Formatting
                             aiBubble.innerHTML = fullResponse
@@ -303,7 +365,9 @@ async function handleSend() {
         chatHistory.push({ role: "assistant", content: fullResponse });
 
     } catch (err) {
-        aiBubble.textContent = "Error: Could not connect to Roogle AI.";
+        aiBubble.textContent = (err && err.message && err.message !== "Failed to fetch")
+            ? "Error: " + err.message
+            : "Error: Could not connect to Roogle AI.";
         console.error(err);
     } finally {
         aiInput.disabled = false;
