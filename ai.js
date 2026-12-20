@@ -5,6 +5,10 @@ const AI_ENDPOINT = "https://ai2.uraverageopdoge.workers.dev";
 
 // State
 let chatHistory = []; 
+let chatEpoch = 0;          // bumps on "New Chat" so late replies can't leak into a new chat
+let isSending = false;      // blocks double-sends
+let currentAbort = null;    // lets "New Chat" cancel an in-flight request
+const MAX_HISTORY_MESSAGES = 12; // matches what the Worker keeps
 
 // Persistent anonymous ID so the Worker's daily per-user limits work (falls back to IP server-side)
 function getAiUserId() {
@@ -20,6 +24,24 @@ function getAiUserId() {
     }
 }
 
+// Escape text so model output / web content can never inject HTML or scripts
+function escapeHtml(str) {
+    return String(str)
+        .replace(/&/g, "&amp;")
+        .replace(/</g, "&lt;")
+        .replace(/>/g, "&gt;")
+        .replace(/"/g, "&quot;")
+        .replace(/'/g, "&#39;");
+}
+
+// Safe basic formatting: escape FIRST, then add bold / inline code / line breaks
+function formatAiText(text) {
+    return escapeHtml(text)
+        .replace(/\*\*(.*?)\*\*/g, "<strong>$1</strong>")   // Bold
+        .replace(/`([^`\n]+)`/g, "<code>$1</code>")         // Inline code
+        .replace(/\n/g, "<br>");                            // Newlines
+}
+
 // Pull readable error text out of a failed Worker response (e.g. 429 daily limit)
 async function readAiError(response) {
     try {
@@ -27,6 +49,13 @@ async function readAiError(response) {
         if (data && data.error) return data.error;
     } catch (e) {}
     return "AI Server Error";
+}
+
+function friendlyAiError(err) {
+    if (!err || !err.message || err.message === "Failed to fetch") {
+        return "Could not connect to Roogle AI.";
+    }
+    return err.message;
 }
 
 // Pull the text piece out of one streamed chunk (supports old + new Workers AI formats)
@@ -167,12 +196,20 @@ if (!document.getElementById("ai-modal")) {
             .send-btn:hover { background: #0056b3; }
             .send-btn:disabled { background: #ccc; cursor: not-allowed; }
 
+            /* --- SMALL SCREENS --- */
+            @media (max-width: 640px) {
+                .ai-layout { flex-direction: column; height: 75vh; }
+                .ai-sidebar { width: auto; flex-direction: row; padding: 8px 10px; border-right: none; border-bottom: 1px solid #e0e0e0; }
+                .ai-sidebar > div { display: none; }
+                .msg-bubble { max-width: 90%; }
+            }
+
             /* Markdown Styling */
             .msg-bubble.ai strong { font-weight: 700; color: #000; }
             .msg-bubble.ai code { background: #e0e0e0; padding: 2px 4px; border-radius: 4px; font-family: monospace; }
         </style>
 
-        <div class="modal-content" style="width: 800px; padding: 0; border: none; overflow: hidden;">
+        <div class="modal-content" style="width: 800px; max-width: 95vw; padding: 0; border: none; overflow: hidden;">
             <div style="padding: 10px 15px; border-bottom: 1px solid #eee; display:flex; justify-content:space-between; align-items:center;">
                 <h2 style="margin:0; font-size: 18px; color: #5f6368;">✨ Roogle AI</h2>
                 <span id="close-ai" class="close" style="font-size:24px;">&times;</span>
@@ -225,6 +262,8 @@ closeAiBtn.addEventListener("click", () => {
 
 aiNewChatBtn.addEventListener("click", () => {
     chatHistory = [];
+    chatEpoch++;
+    if (currentAbort) currentAbort.abort();
     chatContainer.innerHTML = `
         <div class="msg-row ai">
             <div class="msg-bubble ai">Chat cleared. What's on your mind?</div>
@@ -250,64 +289,76 @@ function appendMessage(role, text) {
     return bubble; 
 }
 
-// --- LOGIC UPDATED TO INJECT DATE & PARSE STREAMS ---
-async function handleSend() {
-    const text = aiInput.value.trim();
-    if (!text) return;
-
-    appendMessage("user", text);
-    aiInput.value = "";
-    aiInput.disabled = true;
-    aiSendBtn.disabled = true;
-
-    // The Worker now adds the date, system prompt and web search itself,
-    // so we only send the conversation (user/assistant messages).
-    const messagesToSend = [...chatHistory, { role: "user", content: text }];
-
-    // Image mode: /image <prompt>
-    if (/^\/image\s+/i.test(text)) {
-        const imgBubble = appendMessage("ai", "Generating image...");
-        try {
-            const response = await fetch(AI_ENDPOINT, {
-                method: "POST",
-                headers: { "Content-Type": "application/json" },
-                body: JSON.stringify({
-                    mode: "image",
-                    userId: getAiUserId(),
-                    prompt: text.replace(/^\/image\s+/i, "")
-                })
-            });
-            if (!response.ok) throw new Error(await readAiError(response));
-            const data = await response.json();
-            if (!data.image) throw new Error("No image returned.");
-            imgBubble.textContent = "";
-            const img = document.createElement("img");
-            img.src = data.image;
-            img.style.cssText = "max-width:100%; border-radius:10px; display:block;";
-            imgBubble.appendChild(img);
-            chatContainer.scrollTop = chatContainer.scrollHeight;
-        } catch (err) {
-            imgBubble.textContent = "Error: " + err.message;
-            console.error(err);
-        } finally {
-            aiInput.disabled = false;
-            aiSendBtn.disabled = false;
-            aiInput.focus();
-        }
-        return;
+// --- IMAGE MODE: /image <prompt> ---
+async function sendImage(text, signal) {
+    const imgBubble = appendMessage("ai", "Generating image...");
+    try {
+        const response = await fetch(AI_ENDPOINT, {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            signal,
+            body: JSON.stringify({
+                mode: "image",
+                userId: getAiUserId(),
+                prompt: text.replace(/^\/image\s+/i, "")
+            })
+        });
+        if (!response.ok) throw new Error(await readAiError(response));
+        const data = await response.json();
+        if (!data.image || !/^data:image\//.test(data.image)) throw new Error("No image returned.");
+        imgBubble.textContent = "";
+        const img = document.createElement("img");
+        img.src = data.image;
+        img.style.cssText = "max-width:100%; border-radius:10px; display:block;";
+        imgBubble.appendChild(img);
+        chatContainer.scrollTop = chatContainer.scrollHeight;
+    } catch (err) {
+        if (err && err.name === "AbortError") return;
+        imgBubble.textContent = "Error: " + friendlyAiError(err);
+        console.error(err);
     }
+}
 
-    // Update local history
-    chatHistory.push({ role: "user", content: text });
+// --- CHAT MODE: streaming ---
+async function sendChat(text, signal, epoch) {
+    // The Worker adds the date, system prompt and web search itself,
+    // so we only send the conversation (user/assistant messages).
+    const messagesToSend = [...chatHistory, { role: "user", content: text }].slice(-MAX_HISTORY_MESSAGES);
 
     const aiBubble = appendMessage("ai", "...");
     let fullResponse = "";
     let buffer = ""; 
 
+    // Handles one SSE line: "data: {...}"
+    function handleLine(line) {
+        const trimmed = line.trim();
+        if (!trimmed || /^data:\s*\[DONE\]$/.test(trimmed)) return;
+        if (!trimmed.startsWith("data:")) return;
+
+        let data;
+        try {
+            data = JSON.parse(trimmed.substring(5).trim()); // Remove "data:"
+        } catch (e) {
+            console.error("Error parsing stream line:", trimmed);
+            return;
+        }
+        if (data && data.error) {
+            throw new Error(typeof data.error === "string" ? data.error : "AI stream error");
+        }
+
+        const piece = extractChunkText(data);
+        if (piece) {
+            fullResponse += piece;
+            aiBubble.innerHTML = formatAiText(fullResponse); // Live render (escaped)
+            chatContainer.scrollTop = chatContainer.scrollHeight;
+        }
+    }
+
     try {
         const response = await fetch(AI_ENDPOINT, {
             method: "POST",
             headers: { "Content-Type": "application/json" },
+            signal,
             body: JSON.stringify({ 
                 mode: "chat",
                 userId: getAiUserId(),
@@ -317,59 +368,84 @@ async function handleSend() {
 
         if (!response.ok) throw new Error(await readAiError(response));
 
-        const reader = response.body.getReader();
-        const decoder = new TextDecoder();
-        
         aiBubble.innerHTML = ""; // Clear dots
 
-        while (true) {
-            const { done, value } = await reader.read();
-            if (done) break;
-            
-            const chunk = decoder.decode(value, { stream: true });
-            buffer += chunk;
-            
-            // Split by newlines for SSE format "data: {...}"
-            const lines = buffer.split("\n");
-            
-            // Keep the last incomplete line in the buffer
-            buffer = lines.pop();
+        const ctype = response.headers.get("content-type") || "";
+        if (ctype.includes("application/json")) {
+            // Non-streamed reply (or a JSON error) - handle gracefully
+            const data = await response.json();
+            if (data && data.error) throw new Error(data.error);
+            fullResponse = extractChunkText(data);
+            aiBubble.innerHTML = formatAiText(fullResponse);
+        } else {
+            const reader = response.body.getReader();
+            const decoder = new TextDecoder();
 
-            for (const line of lines) {
-                const trimmed = line.trim();
-                if (!trimmed || trimmed === "data: [DONE]") continue;
+            while (true) {
+                const { done, value } = await reader.read();
+                if (done) break;
 
-                if (trimmed.startsWith("data:")) {
-                    try {
-                        const jsonStr = trimmed.substring(5).trim(); // Remove "data:"
-                        const data = JSON.parse(jsonStr);
-                        const piece = extractChunkText(data);
-                        
-                        if (piece) {
-                            fullResponse += piece;
-                            
-                            // Live Render with Basic Formatting
-                            aiBubble.innerHTML = fullResponse
-                                .replace(/\*\*(.*?)\*\*/g, '<strong>$1</strong>') // Bold
-                                .replace(/\n/g, '<br>'); // Newlines
-                                
-                            chatContainer.scrollTop = chatContainer.scrollHeight;
-                        }
-                    } catch (e) {
-                        console.error("Error parsing stream line:", trimmed);
-                    }
-                }
+                buffer += decoder.decode(value, { stream: true });
+
+                // Split by newlines for SSE format "data: {...}"
+                const lines = buffer.split("\n");
+                // Keep the last incomplete line in the buffer
+                buffer = lines.pop();
+                for (const line of lines) handleLine(line);
             }
+
+            // Flush whatever is left (last line may have no trailing newline)
+            buffer += decoder.decode();
+            if (buffer.trim()) handleLine(buffer);
         }
 
-        chatHistory.push({ role: "assistant", content: fullResponse });
+        if (!fullResponse.trim()) {
+            aiBubble.textContent = "Error: The AI sent an empty reply. Please try again.";
+            return; // don't save a failed turn into the history
+        }
+
+        // Only save the turn once it fully succeeded, and only if the chat wasn't reset meanwhile
+        if (epoch === chatEpoch) {
+            chatHistory.push({ role: "user", content: text });
+            chatHistory.push({ role: "assistant", content: fullResponse });
+        }
 
     } catch (err) {
-        aiBubble.textContent = (err && err.message && err.message !== "Failed to fetch")
-            ? "Error: " + err.message
-            : "Error: Could not connect to Roogle AI.";
+        if (err && err.name === "AbortError") return;
         console.error(err);
+        if (fullResponse.trim()) {
+            // Keep what we already got, and say the reply was cut off
+            aiBubble.innerHTML = formatAiText(fullResponse) + "<br><em>(Reply was cut off: " + escapeHtml(friendlyAiError(err)) + ")</em>";
+        } else {
+            aiBubble.textContent = "Error: " + friendlyAiError(err);
+        }
+    }
+}
+
+async function handleSend() {
+    if (isSending) return;
+    const text = aiInput.value.trim();
+    if (!text) return;
+
+    isSending = true;
+    const epoch = chatEpoch;
+    currentAbort = new AbortController();
+    const signal = currentAbort.signal;
+
+    appendMessage("user", text);
+    aiInput.value = "";
+    aiInput.disabled = true;
+    aiSendBtn.disabled = true;
+
+    try {
+        if (/^\/image\s+/i.test(text)) {
+            await sendImage(text, signal);
+        } else {
+            await sendChat(text, signal, epoch);
+        }
     } finally {
+        isSending = false;
+        currentAbort = null;
         aiInput.disabled = false;
         aiSendBtn.disabled = false;
         aiInput.focus();
@@ -378,7 +454,11 @@ async function handleSend() {
 
 aiSendBtn.addEventListener("click", handleSend);
 aiInput.addEventListener("keydown", (e) => {
-    if (e.key === "Enter") handleSend();
+    // isComposing: don't send while an IME (Japanese/Chinese/Korean keyboard) is still composing
+    if (e.key === "Enter" && !e.isComposing) {
+        e.preventDefault();
+        handleSend();
+    }
 });
 
 const btnAiSidebar = document.getElementById("btn-ai-sidebar");
