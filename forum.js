@@ -10,9 +10,9 @@ if (!document.getElementById("forum-modal")) {
             #forum-modal .forum-shell {
                 display: flex;
                 flex-direction: column;
-                width: 920px;
+                width: 1380px;
                 max-width: 96vw;
-                height: 620px;
+                height: 930px;
                 max-height: 90vh;
                 background: #f1f3f4;
                 border-radius: 10px;
